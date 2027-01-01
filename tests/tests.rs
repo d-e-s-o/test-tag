@@ -88,6 +88,53 @@ mod namespace3 {
 }
 
 
+#[test_tag::tag(group, shared)]
+mod grouped {
+  use test_tag::tag;
+
+
+  const VALUE: u32 = 42;
+
+  const fn helper() -> u32 {
+    VALUE
+  }
+
+
+  #[test]
+  #[ignore]
+  fn first() {
+    const EXPECTED: u32 = helper();
+    assert_eq!(EXPECTED, 42);
+  }
+
+
+  #[tag(local)]
+  #[test]
+  #[ignore]
+  fn second() {
+    let () = first();
+  }
+
+
+  #[cfg(any())]
+  #[test]
+  fn disabled() {}
+
+
+  #[cfg_attr(test, cfg(any()))]
+  #[test]
+  fn also_disabled() {}
+
+
+  #[test_tag::tag(nested)]
+  mod child {
+    #[tokio::test]
+    #[ignore]
+    async fn third() {}
+  }
+}
+
+
 /// The only default-runnable test. It recursively invokes the binary to
 /// check that ignored tests have the expected set of tags.
 #[test]
@@ -120,5 +167,16 @@ fn main() {
       "namespace3::test8::tag3::test".to_string(),
     };
     assert_eq!(tests, expected);
+  }
+
+  {
+    let tests = run_tests(&[":group:"]).unwrap();
+    let expected = hashset! {
+      "grouped::first::group::shared::test".to_string(),
+      "grouped::second::group::shared::local::test".to_string(),
+      "grouped::child::third::group::shared::nested::test".to_string(),
+    };
+    assert_eq!(tests, expected);
+    assert_eq!(run_tests(&[":shared:"]).unwrap(), expected);
   }
 }

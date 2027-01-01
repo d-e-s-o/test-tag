@@ -36,6 +36,8 @@
 
 extern crate proc_macro;
 
+use std::mem::take;
+
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as Tokens;
 
@@ -49,7 +51,9 @@ use syn::spanned::Spanned as _;
 use syn::Attribute;
 use syn::Error;
 use syn::Ident;
+use syn::Item;
 use syn::ItemFn;
+use syn::ItemMod;
 use syn::Meta;
 use syn::MetaNameValue;
 use syn::PathArguments;
@@ -66,6 +70,8 @@ type Tags = Punctuated<Ident, Token![,]>;
 ///
 /// The attribute can be used to associate one or more tags with a test. The
 /// attribute should be placed before the eventual `#[test]` attribute.
+/// On an inline module, it applies to all tests in that module and its
+/// inline submodules. Module tags precede any tags on individual tests.
 ///
 /// # Example
 ///
@@ -104,10 +110,94 @@ pub fn tag(attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// - `attrs`: `tag1, tag2`
 /// - `item`: `#[tag(tag3)] #[test] fn it_works() { assert_eq!(2 + 2, 4); }`
 fn try_tag(attrs: TokenStream, item: TokenStream) -> Result<Tokens> {
-  // Parse the list of tags directly provided to *this* macro
-  // instantiation.
-  let mut tags = parse_tags(attrs)?;
-  let input = ItemFn::parse.parse(item)?;
+  tag_item(parse_tags(attrs)?, Item::parse.parse(item)?, Tokens::new())
+}
+
+
+fn tag_item(tags: Tags, item: Item, guards: Tokens) -> Result<Tokens> {
+  match item {
+    Item::Fn(func) => tag_fn(tags, func, guards),
+    Item::Mod(module) => tag_module(tags, module),
+    item => Err(Error::new_spanned(
+      item,
+      "expected a function or inline module",
+    )),
+  }
+}
+
+
+/// Apply the module's tags to tests without changing helpers or requiring
+/// the attribute macro to be in scope inside the module.
+fn tag_module(mut tags: Tags, mut module: ItemMod) -> Result<Tokens> {
+  let Some((_, items)) = &mut module.content else {
+    return Err(Error::new_spanned(
+      module.ident,
+      "only inline modules can be tagged",
+    ))
+  };
+  let (more_tags, attrs) = parse_tag_attrs(module.attrs)?;
+  let () = tags.extend(more_tags);
+  module.attrs = attrs;
+
+  for item in take(items) {
+    let (attrs, guards) = match &item {
+      Item::Fn(func) if func.attrs.iter().any(is_test_attr) => {
+        (&func.attrs, test_guards(&func.attrs)?)
+      },
+      Item::Mod(child) if child.content.is_some() => (&child.attrs, Tokens::new()),
+      _ => {
+        let () = items.push(item);
+        continue
+      },
+    };
+
+    // Leave a local tag invocation for rustc to resolve. Consuming it
+    // here could turn a `use test_tag::tag` into an unused import.
+    let expanded = if let Some(attr) = attrs.iter().find(|a| is_test_tag_attr(a)) {
+      let path = attr.path();
+      quote! { #guards #[#path(#tags)] #item }
+    } else {
+      tag_item(tags.iter().cloned().collect(), item, guards)?
+    };
+    let () = items.push(Item::Verbatim(expanded));
+  }
+  Ok(quote! { #module })
+}
+
+
+/// Recognize both `#[test]` and qualified attributes such as `#[tokio::test]`.
+fn is_test_attr(attr: &Attribute) -> bool {
+  attr
+    .path()
+    .segments
+    .last()
+    .is_some_and(|s| s.ident == "test")
+}
+
+
+/// When expanding a module, rustc hasn't stripped disabled tests yet.
+/// Gate the generated names too, without copying function-only attributes
+/// such as `ignore` onto modules or imports.
+fn test_guards(attrs: &[Attribute]) -> Result<Tokens> {
+  let mut guards = quote! { #[cfg(test)] };
+  for attr in attrs {
+    if attr.path().is_ident("cfg") {
+      guards.extend(quote! { #attr });
+    } else if attr.path().is_ident("cfg_attr") {
+      let args = attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?;
+      let mut args = args.iter();
+      let condition = args.next();
+      for cfg in args.filter(|arg| arg.path().is_ident("cfg")) {
+        guards.extend(quote! { #[cfg_attr(#condition, #cfg)] });
+      }
+    }
+  }
+  Ok(guards)
+}
+
+
+/// Expand a single test, including any additional tags on the function.
+fn tag_fn(mut tags: Tags, input: ItemFn, guards: Tokens) -> Result<Tokens> {
   let ItemFn {
     attrs,
     vis,
@@ -118,7 +208,7 @@ fn try_tag(attrs: TokenStream, item: TokenStream) -> Result<Tokens> {
   // Now also parse the attributes of the annotated function and filter
   // out any additional `test_tag::tag` candidates, parsing their tags
   // in the process.
-  let (more_tags, mut attrs) = parse_fn_attrs(attrs)?;
+  let (more_tags, mut attrs) = parse_tag_attrs(attrs)?;
   let () = tags.extend(more_tags);
   let () = rewrite_test_attrs(&mut attrs);
 
@@ -162,9 +252,12 @@ fn try_tag(attrs: TokenStream, item: TokenStream) -> Result<Tokens> {
   //     directly, because that would conflict with potential user
   //     imports.
   result = quote! {
+    #guards
     use ::std::prelude::v1::*;
+    #guards
     #[allow(unused_imports)]
     #vis use #test_name::#import::test as #test_name;
+    #guards
     #[doc(hidden)]
     pub mod #test_name {
       use super::*;
@@ -191,11 +284,11 @@ fn parse_tags(attrs: TokenStream) -> Result<Tags> {
 }
 
 
-/// Parse the list of attributes to a function.
+/// Parse the attributes of a function or module.
 ///
 /// In the process, this function filters out anything resembling a
-/// `tag` attribute and attempts to parsing its tags.
-fn parse_fn_attrs(attrs: Vec<Attribute>) -> Result<(Tags, Vec<Attribute>)> {
+/// `tag` attribute and attempts to parse its tags.
+fn parse_tag_attrs(attrs: Vec<Attribute>) -> Result<(Tags, Vec<Attribute>)> {
   let mut tags = Tags::new();
   let mut passthrough_attrs = Vec::new();
 
